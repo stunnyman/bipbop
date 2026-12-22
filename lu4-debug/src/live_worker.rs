@@ -1,4 +1,4 @@
-﻿//! Живой фоновый воркер: драйверы -> игра -> хуки -> приём S2C / отправка C2S.
+//! Живой фоновый воркер: драйверы -> игра -> хуки -> приём S2C / отправка C2S.
 //! Общается с GUI через каналы (не блокирует интерфейс).
 use crate::{
     config::*,
@@ -7,6 +7,7 @@ use crate::{
     live::{self, RxFrame, SendResult},
     memory::{self, Game, LoadReport, WinServices},
     packets, resolve,
+    send_log::{Attempt, SendLog},
 };
 use std::{
     sync::mpsc::{self, Receiver, Sender},
@@ -147,6 +148,16 @@ struct Connection {
 }
 
 fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
+    let mut send_log = match SendLog::open() {
+        Ok((log, path)) => {
+            let _ = ev.send(Event::Log(false, format!("Type2 send log: {}", path.display())));
+            Some(log)
+        }
+        Err(err) => {
+            let _ = ev.send(Event::Log(true, format!("Type2 send log: {err}")));
+            None
+        }
+    };
     let mut live: Option<Connection> = None;
     let mut last_status = Instant::now() - Duration::from_secs(10);
     let mut cached_status = status();
@@ -311,7 +322,7 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
                     burst = Some((q, Instant::now()));
                     if let Some(c) = live.as_mut() {
                         match packets::build_chat(&first) {
-                            Ok(frame) => send_frame(c, &frame[2..], &ev),
+                            Ok(frame) => send_frame(c, &frame[2..], &ev, &mut send_log),
                             Err(e) => {
                                 let _ = ev.send(Event::Error(format!("Чат: {e}")));
                             }
@@ -322,7 +333,7 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
             Ok(Command::Chat(text)) => {
                 if let Some(c) = live.as_mut() {
                     match packets::build_chat(&text) {
-                        Ok(frame) => send_frame(c, &frame[2..], &ev),
+                        Ok(frame) => send_frame(c, &frame[2..], &ev, &mut send_log),
                         Err(e) => {
                             let _ = ev.send(Event::Error(format!("Чат: {e}")));
                         }
@@ -396,7 +407,7 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
             }
             Ok(Command::Raw(payload)) => {
                 if let Some(c) = live.as_mut() {
-                    send_frame(c, &payload, &ev);
+                    send_frame(c, &payload, &ev, &mut send_log);
                 }
             }
         }
@@ -411,7 +422,7 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
                 if let Some(c) = live.as_mut() {
                     let payload = actions.pop_front().unwrap();
                     let _ = throttle.schedule(now);
-                    send_frame(c, &payload, &ev);
+                    send_frame(c, &payload, &ev, &mut send_log);
                 } else {
                     actions.clear();
                     throttle.reset();
@@ -458,7 +469,7 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
                 let msg = q.pop_front().unwrap();
                 if let Some(c) = live.as_mut() {
                     match packets::build_chat(&msg) {
-                        Ok(frame) => send_frame(c, &frame[2..], &ev),
+                        Ok(frame) => send_frame(c, &frame[2..], &ev, &mut send_log),
                         Err(e) => {
                             let _ = ev.send(Event::Error(format!("Чат: {e}")));
                         }
@@ -590,18 +601,40 @@ fn drain_records(c: &mut Connection) -> Result<Vec<(bool, Vec<u8>)>, String> {
     Ok(out)
 }
 
-fn send_frame(c: &mut Connection, payload: &[u8], ev: &Sender<Event>) {
-    let Some(mut st) = c.send.clone() else {
-        let _ = ev.send(Event::Error("send-хук не установлен".into()));
-        return;
-    };
-    let frame = match crate::frame::build_frame(payload) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = ev.send(Event::Error(format!("Фрейм: {e}")));
-            return;
+fn send_frame(c: &mut Connection, payload: &[u8], ev: &Sender<Event>, log: &mut Option<SendLog>) {
+    let start = Instant::now();
+    let mut attempt = Attempt::new(payload);
+    let result = send_frame_inner(c, payload, ev, &mut attempt);
+    if let Err(err) = &result {
+        attempt.dt_ms = start.elapsed().as_secs_f64() * 1000.0;
+        attempt.failed(err);
+    }
+    if let Some(log) = log {
+        if let Err(err) = log.write(attempt) {
+            let _ = ev.send(Event::Log(true, format!("Type2 send log write failed: {err}")));
         }
-    };
+    }
+    match result {
+        Ok(res) => {
+            // эхо C2S в ленту
+            let _ = ev.send(Event::Records(vec![(false, payload.to_vec())]));
+            let _ = ev.send(Event::Sent(res));
+        }
+        Err(err) => {
+            let _ = ev.send(Event::Error(err));
+        }
+    }
+}
+
+fn send_frame_inner(
+    c: &mut Connection,
+    payload: &[u8],
+    ev: &Sender<Event>,
+    attempt: &mut Attempt,
+) -> Result<SendResult, String> {
+    let frame = crate::frame::build_frame(payload).map_err(|e| format!("Фрейм: {e}"))?;
+    attempt.frame_len = Some(frame.len());
+    let mut st = c.send.clone().ok_or("send-хук не установлен")?;
     // Если Connection уже известен (из recv-хука) — берём сокет прямо из него,
     // не полагаясь на поиск по vtable в образе/heap.
     if st.conn == 0 || st.sock_ptr == 0 {
@@ -620,10 +653,8 @@ fn send_frame(c: &mut Connection, payload: &[u8], ev: &Sender<Event>) {
         }
     }
     if st.conn == 0 || st.sock_ptr == 0 {
-        if let Err(e) = hooks::ensure_socket(&mut c.game, st.ctx, Some(&mut st), false) {
-            let _ = ev.send(Event::Error(format!("Сокет: {e}")));
-            return;
-        }
+        hooks::ensure_socket(&mut c.game, st.ctx, Some(&mut st), false)
+            .map_err(|e| format!("Сокет: {e}"))?;
     }
     c.send = Some(st.clone());
     if st.conn != 0 {
@@ -642,6 +673,14 @@ fn send_frame(c: &mut Connection, payload: &[u8], ev: &Sender<Event>) {
     let returned_after = c.game.u32(st.ctx + CTX_SEND_OK as u64).ok();
     let trigger = c.game.u32(st.ctx + CTX_TRIGGER as u64).ok();
     let timeout_count = c.game.u32(st.ctx + CTX_TIMEOUTS as u64).ok();
+    attempt.claimed_before = claimed_before;
+    attempt.claimed_after = claimed_after;
+    attempt.returned_before = returned_before;
+    attempt.returned_after = returned_after;
+    attempt.trigger = trigger;
+    attempt.hook_timeouts = timeout_count;
+    attempt.reenter = c.game.u32(st.ctx + CTX_REENTER as u64).ok();
+    attempt.lockfail = c.game.u32(st.ctx + CTX_LOCKFAIL as u64).ok();
     let outcome = match &result {
         Ok(res) => format!(
             "ack={} phase={} err={} ret={}/{} elapsed_ms={:.1} ok={}",
@@ -657,11 +696,12 @@ fn send_frame(c: &mut Connection, payload: &[u8], ev: &Sender<Event>) {
     ));
     match result {
         Ok(res) => {
+            attempt.finish(&res);
             if let Some((conn, dec, ctr0)) = diag {
                 let ctr1 = c.game.u64(conn + CONN_SEND_CTR as u64).ok();
-                let reenter = c.game.u32(st.ctx + CTX_REENTER as u64).unwrap_or(0);
-                let lockfail = c.game.u32(st.ctx + CTX_LOCKFAIL as u64).unwrap_or(0);
-                let timeouts = c.game.u32(st.ctx + CTX_TIMEOUTS as u64).unwrap_or(0);
+                let reenter = attempt.reenter.unwrap_or(0);
+                let lockfail = attempt.lockfail.unwrap_or(0);
+                let timeouts = timeout_count.unwrap_or(0);
                 let _ = ev.send(Event::Log(
                     false,
                     format!(
@@ -677,13 +717,9 @@ fn send_frame(c: &mut Connection, payload: &[u8], ev: &Sender<Event>) {
                     ),
                 ));
             }
-            // эхо C2S в ленту
-            let _ = ev.send(Event::Records(vec![(false, payload.to_vec())]));
-            let _ = ev.send(Event::Sent(res));
+            Ok(res)
         }
-        Err(e) => {
-            let _ = ev.send(Event::Error(format!("Отправка: {e}")));
-        }
+        Err(e) => Err(format!("Отправка: {e}")),
     }
 }
 

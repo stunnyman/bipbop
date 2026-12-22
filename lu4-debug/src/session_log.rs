@@ -6,7 +6,7 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     let mut t = std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
     // GetLocalTime initializes the entire SYSTEMTIME in the supplied buffer.
     let t = unsafe {
