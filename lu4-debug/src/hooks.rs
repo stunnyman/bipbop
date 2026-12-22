@@ -140,8 +140,11 @@ fn check_free(g: &mut Game, addr: u64, size: usize, probe: bool) -> bool {
         return false;
     }
     // 2. страница(ы) должны быть реально записываемыми (проверка записью с восстановлением),
-    //    иначе шеллкод/игра упадут при записи в ctx или в пещеру
-    if probe {
+    //    иначе шеллкод/игра упадут при записи в ctx или в пещеру.
+    //    Для executable RX-пещер probe не обязателен: драйвер пишет в RX через user_write
+    //    (как в Python npy/resident/install.py), а провал пробной записи на RX не должен
+    //    отбраковывать валидного кандидата.
+    if probe && !(g.region_info(addr).map(|(_, _, p, _)| (p & 0xFF) == 0x20).unwrap_or(false)) {
         let n = size.min(32);
         let Some(orig) = read_strict(g, addr, n) else { return false };
         let pattern: Vec<u8> = orig.iter().map(|b| b ^ 0x5A).collect();
