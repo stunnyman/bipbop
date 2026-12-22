@@ -69,6 +69,8 @@ struct App {
     live_info: String,
     chat_text: String,
     skill_id: u32,
+    target_id: u32,
+    target_xyz: [i32; 3],
     raw_hex: String,
     client_path: String,
 }
@@ -463,6 +465,29 @@ impl App {
                 ui.add(egui::DragValue::new(&mut self.skill_id).range(0..=u32::MAX));
                 if ui.button("Применить").clicked() {
                     let _ = self.live.tx.send(Command::Skill(self.skill_id));
+                }
+                ui.separator();
+                ui.label("Цель ID");
+                ui.add(egui::DragValue::new(&mut self.target_id).range(0..=u32::MAX));
+                for (i, label) in ["X", "Y", "Z"].iter().enumerate() {
+                    ui.label(*label);
+                    ui.add(egui::DragValue::new(&mut self.target_xyz[i]));
+                }
+                if ui.button("Выбрать цель").clicked() {
+                    let [x, y, z] = self.target_xyz;
+                    let _ = self.live.tx.send(Command::Target { target_id: self.target_id, x, y, z });
+                }
+                if ui.button("Атаковать цель").clicked() {
+                    let [x, y, z] = self.target_xyz;
+                    let _ = self.live.tx.send(Command::Attack { target_id: self.target_id, x, y, z });
+                }
+                if ui.button("Каст по цели").clicked() {
+                    let [x, y, z] = self.target_xyz;
+                    let _ = self.live.tx.send(Command::CastAt {
+                        skill_id: self.skill_id,
+                        target_id: self.target_id,
+                        x, y, z,
+                    });
                 }
                 ui.separator();
                 ui.add(
@@ -1304,6 +1329,8 @@ fn main() -> eframe::Result<()> {
                 live_info: String::new(),
                 chat_text: String::new(),
                 skill_id: 3,
+                target_id: 0,
+                target_xyz: [0; 3],
                 raw_hex: String::new(),
                 client_path: "L:\\l2\\lu4\\Liberta Ultimata 4\\lu4.exe".into(),
             }))

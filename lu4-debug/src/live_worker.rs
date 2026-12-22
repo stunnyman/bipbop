@@ -59,6 +59,11 @@ pub enum Command {
     Chat(String),
     ChatBurst(Vec<String>),
     Skill(u32),
+    Target { target_id: u32, x: i32, y: i32, z: i32 },
+    Attack { target_id: u32, x: i32, y: i32, z: i32 },
+    /// Каст по цели: сначала выбор цели (0x0F), затем скилл (0x39).
+    CastAt { skill_id: u32, target_id: u32, x: i32, y: i32, z: i32 },
+    Move { x: i32, y: i32, z: i32, ox: i32, oy: i32, oz: i32 },
     Raw(Vec<u8>), // готовый payload без длины
     Shutdown,
 }
@@ -146,10 +151,13 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
     let mut last_status = Instant::now() - Duration::from_secs(10);
     let mut cached_status = status();
     let mut burst: Option<(std::collections::VecDeque<String>, Instant)> = None;
+    // Очередь действий (цель/атака/каст/движение) с общим троттлингом.
+    let mut actions: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    let mut throttle = packets::Throttle::new(packets::ACTION_INTERVAL);
     let _ = ev.send(Event::Status(cached_status.clone()));
 
     loop {
-        let timeout = if live.is_some() { Duration::from_millis(40) } else { Duration::from_millis(200) };
+        let timeout = if live.is_some() { Duration::from_millis(20) } else { Duration::from_millis(200) };
         let cmd = cmd_rx.recv_timeout(timeout);
         let mut quit = false;
         match cmd {
@@ -322,9 +330,68 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
                 }
             }
             Ok(Command::Skill(id)) => {
-                if let Some(c) = live.as_mut() {
-                    let frame = packets::build_use_skill(id);
-                    send_frame(c, &frame[2..], &ev);
+                if live.is_some() {
+                    match packets::build_use_skill_checked(id) {
+                        Ok(frame) => actions.push_back(frame[2..].to_vec()),
+                        Err(e) => {
+                            let _ = ev.send(Event::Error(format!("Скилл: {e}")));
+                        }
+                    }
+                } else {
+                    let _ = ev.send(Event::Error("Нет подключения".into()));
+                }
+            }
+            Ok(Command::Target { target_id, x, y, z }) => {
+                if live.is_some() {
+                    match packets::build_target(target_id, x as i64, y as i64, z as i64) {
+                        Ok(frame) => actions.push_back(frame[2..].to_vec()),
+                        Err(e) => {
+                            let _ = ev.send(Event::Error(format!("Цель: {e}")));
+                        }
+                    }
+                } else {
+                    let _ = ev.send(Event::Error("Нет подключения".into()));
+                }
+            }
+            Ok(Command::Attack { target_id, x, y, z }) => {
+                if live.is_some() {
+                    match packets::build_attack(target_id, x as i64, y as i64, z as i64) {
+                        Ok(frame) => actions.push_back(frame[2..].to_vec()),
+                        Err(e) => {
+                            let _ = ev.send(Event::Error(format!("Атака: {e}")));
+                        }
+                    }
+                } else {
+                    let _ = ev.send(Event::Error("Нет подключения".into()));
+                }
+            }
+            Ok(Command::CastAt { skill_id, target_id, x, y, z }) => {
+                if live.is_some() {
+                    let built = packets::build_target(target_id, x as i64, y as i64, z as i64)
+                        .and_then(|t| packets::build_use_skill_checked(skill_id).map(|s| (t, s)));
+                    match built {
+                        Ok((target, skill)) => {
+                            actions.push_back(target[2..].to_vec());
+                            actions.push_back(skill[2..].to_vec());
+                        }
+                        Err(e) => {
+                            let _ = ev.send(Event::Error(format!("Каст: {e}")));
+                        }
+                    }
+                } else {
+                    let _ = ev.send(Event::Error("Нет подключения".into()));
+                }
+            }
+            Ok(Command::Move { x, y, z, ox, oy, oz }) => {
+                if live.is_some() {
+                    match packets::build_move(x as i64, y as i64, z as i64, (ox as i64, oy as i64, oz as i64)) {
+                        Ok(frame) => actions.push_back(frame[2..].to_vec()),
+                        Err(e) => {
+                            let _ = ev.send(Event::Error(format!("Движение: {e}")));
+                        }
+                    }
+                } else {
+                    let _ = ev.send(Event::Error("Нет подключения".into()));
                 }
             }
             Ok(Command::Raw(payload)) => {
@@ -335,6 +402,23 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
         }
         if quit {
             break;
+        }
+        // Троттлинг очереди действий: не чаще одного пакета за ACTION_INTERVAL.
+        if !actions.is_empty() {
+            let now = Instant::now();
+            let delay = throttle.delay(now);
+            if delay.is_zero() {
+                if let Some(c) = live.as_mut() {
+                    let payload = actions.pop_front().unwrap();
+                    let _ = throttle.schedule(now);
+                    send_frame(c, &payload, &ev);
+                } else {
+                    actions.clear();
+                    throttle.reset();
+                }
+            } else {
+                thread::sleep(delay.min(Duration::from_millis(10)));
+            }
         }
         // периодическое обновление статуса служб
         if last_status.elapsed() > Duration::from_secs(1) {
