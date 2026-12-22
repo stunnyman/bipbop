@@ -1,0 +1,15 @@
+﻿# Rust build artifacts
+/lu4-debug/target/
+
+# `npy` is a junction to a separate working tree outside this repository.
+/npy/
+
+# Python-generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local IDE and OS files
+.vs/
+.vscode/
+Thumbs.db
