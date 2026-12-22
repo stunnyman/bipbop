@@ -77,6 +77,7 @@ struct App {
     // --- радар ---
     world: World,
     show_radar: bool,
+    show_self_stats: bool,
     radar_radius: f32,
     started: Instant,
 }
@@ -541,6 +542,34 @@ impl App {
                 false
             }
         }
+    }
+
+    fn self_stats(&mut self, ctx: &egui::Context) {
+        if !self.show_self_stats {
+            return;
+        }
+
+        let world = &self.world;
+        let display = |value: Option<u32>| value.map_or_else(|| "—".into(), |v| v.to_string());
+        egui::Window::new("Персонаж")
+            .open(&mut self.show_self_stats)
+            .resizable(false)
+            .default_width(170.0)
+            .default_pos([355.0, 140.0])
+            .show(ctx, |ui| {
+                ui.label(format!("ID: {}", display(Some(world.self_id).filter(|id| *id != 0))));
+                for (label, current, max) in [
+                    ("HP", world.self_hp, world.self_max_hp),
+                    ("MP", world.self_mp, world.self_max_mp),
+                    ("CP", world.self_cp, world.self_max_cp),
+                ] {
+                    ui.label(format!("{label}: {} / {}", display(current), display(max)));
+                }
+                match world.self_pos {
+                    Some((x, y, z)) => ui.label(format!("x: {x}, y: {y}, z: {z}")),
+                    None => ui.label("нет позиции"),
+                };
+            });
     }
 
     fn radar(&mut self, ctx: &egui::Context) {
@@ -1172,6 +1201,7 @@ impl eframe::App for App {
                             egui::Checkbox::new(&mut self.show_log, "Лог"),
                         );
                         ui.checkbox(&mut self.show_radar, "Радар");
+                        ui.checkbox(&mut self.show_self_stats, "Статы");
                         ui.colored_label(
                             MUTED,
                             format!(
@@ -1462,6 +1492,7 @@ impl eframe::App for App {
             });
         self.show_editor(ctx);
         self.radar(ctx);
+        self.self_stats(ctx);
         if self.job.is_some() || self.playing || self.live_connected {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1552,6 +1583,7 @@ fn main() -> eframe::Result<()> {
                 client_path: "L:\\l2\\lu4\\Liberta Ultimata 4\\lu4.exe".into(),
                 world: World::new(),
                 show_radar: true,
+                show_self_stats: true,
                 radar_radius: 1500.0,
                 started: Instant::now(),
             }))

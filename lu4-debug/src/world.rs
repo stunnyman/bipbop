@@ -23,6 +23,12 @@ pub struct Entity {
 pub struct World {
     pub self_id: u32,
     pub self_pos: Option<(i32, i32, i32)>,
+    pub self_hp: Option<u32>,
+    pub self_max_hp: Option<u32>,
+    pub self_mp: Option<u32>,
+    pub self_max_mp: Option<u32>,
+    pub self_cp: Option<u32>,
+    pub self_max_cp: Option<u32>,
     pub target_id: u32,
     pub entities: HashMap<u32, Entity>,
 }
@@ -362,32 +368,39 @@ impl World {
             entries.push((key, value));
         }
 
-        let Some(e) = self.entities.get_mut(&id) else {
-            return false;
-        };
         let mut changed = false;
         for (key, value) in entries {
-            match key {
-                KEY_HP => {
-                    let v = Some(value);
-                    if e.hp != v {
-                        e.hp = v;
-                        changed = true;
-                    }
+            if id != 0 && id == self.self_id {
+                // Hypothesized L2 mapping for current and maximum HP, MP, and CP.
+                let stat = match key {
+                    KEY_HP => Some(&mut self.self_hp),
+                    KEY_MAX_HP => Some(&mut self.self_max_hp),
+                    11 => Some(&mut self.self_mp),
+                    12 => Some(&mut self.self_max_mp),
+                    13 => Some(&mut self.self_cp),
+                    14 => Some(&mut self.self_max_cp),
+                    _ => None,
+                };
+                if let Some(stat) = stat {
+                    changed |= stat.replace(value) != Some(value);
                 }
-                KEY_MAX_HP => {
-                    let v = Some(value);
-                    if e.max_hp != v {
-                        e.max_hp = v;
-                        changed = true;
-                    }
+            }
+            if let Some(e) = self.entities.get_mut(&id) {
+                let stat = match key {
+                    KEY_HP => Some(&mut e.hp),
+                    KEY_MAX_HP => Some(&mut e.max_hp),
+                    _ => None,
+                };
+                if let Some(stat) = stat {
+                    changed |= stat.replace(value) != Some(value);
                 }
-                _ => {}
             }
         }
-        if e.last_seen != now_ms {
-            e.last_seen = now_ms;
-            changed = true;
+        if let Some(e) = self.entities.get_mut(&id) {
+            if e.last_seen != now_ms {
+                e.last_seen = now_ms;
+                changed = true;
+            }
         }
         changed
     }
@@ -630,6 +643,35 @@ mod tests {
         p[5..9].copy_from_slice(&d32(55));
         assert!(w.apply_s2c(&p, 1));
         assert_eq!(w.target_id, 55);
+    }
+
+    #[test]
+    fn status_update_sets_self_stats_without_entity() {
+        let mut w = World::new();
+        assert!(w.apply_s2c(&user_info(42, (10, -20, 30)), 1));
+        assert_eq!(w.self_pos, Some((10, -20, 30)));
+        assert!(w.apply_s2c(&move_pkt(42, (-40, 50, 60)), 2));
+        assert_eq!(w.self_pos, Some((-40, 50, 60)));
+        assert!(w.entities.is_empty());
+
+        let mut packet = vec![0x18];
+        packet.extend_from_slice(&d32(42));
+        packet.extend_from_slice(&d32(6));
+        for (key, value) in [(9, 80), (10, 100), (11, 60), (12, 70), (13, 0), (14, 50)] {
+            packet.extend_from_slice(&d32(key));
+            packet.extend_from_slice(&d32(value));
+        }
+
+        for short in [&packet[..13], &[0x32, 42][..], &[0x2F, 42][..]] {
+            assert!(!w.apply_s2c(short, 3));
+        }
+        assert_eq!(w.self_hp, None);
+        assert_eq!(w.self_pos, Some((-40, 50, 60)));
+        assert!(w.apply_s2c(&packet, 4));
+        assert_eq!((w.self_hp, w.self_max_hp), (Some(80), Some(100)));
+        assert_eq!((w.self_mp, w.self_max_mp), (Some(60), Some(70)));
+        assert_eq!((w.self_cp, w.self_max_cp), (Some(0), Some(50)));
+        assert!(!w.apply_s2c(&packet, 5));
     }
 
     #[test]
