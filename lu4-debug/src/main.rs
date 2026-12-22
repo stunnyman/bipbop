@@ -1,4 +1,4 @@
-﻿#![windows_subsystem = "windows"]
+#![windows_subsystem = "windows"]
 use eframe::egui::{self, Color32, RichText};
 mod dialog;
 mod hex_view;
@@ -7,6 +7,7 @@ use lu4_debug::annotations::{FilterPreset, Settings};
 use lu4_debug::backend::{Direction, Filter, Format, Packet, Session, View};
 use lu4_debug::live_worker::{Command, DriverState, Event, LiveHandle, LiveStatus};
 use lu4_debug::session_log::SessionLog;
+use lu4_debug::world::World;
 use std::{
     collections::BTreeSet,
     io,
@@ -73,6 +74,11 @@ struct App {
     target_xyz: [i32; 3],
     raw_hex: String,
     client_path: String,
+    // --- радар ---
+    world: World,
+    show_radar: bool,
+    radar_radius: f32,
+    started: Instant,
 }
 
 const BG: Color32 = Color32::from_rgb(14, 19, 30);
@@ -290,6 +296,7 @@ impl App {
                 Event::Log(err, msg) => self.report(err, msg),
                 Event::Connected { pid, base, hook, encrypt_fn, conn, sock_ptr } => {
                     self.live_connected = true;
+                    self.world = World::new();
                     self.live_info = format!(
                         "PID {pid} · база {base:#x} · хук {hook:#x} · encryptFn {} · conn {} · sock {}",
                         encrypt_fn.map(|v| format!("{v:#x}")).unwrap_or_else(|| "—".into()),
@@ -300,9 +307,13 @@ impl App {
                 }
                 Event::Records(records) => {
                     let mut session = (*self.session).clone();
+                    let now_ms = self.started.elapsed().as_millis() as u64;
                     for (is_server, bytes) in records {
                         if bytes.is_empty() {
                             continue;
+                        }
+                        if is_server {
+                            self.world.apply_s2c(&bytes, now_ms);
                         }
                         let direction = if is_server { Direction::Server } else { Direction::Client };
                         let text = match direction {
@@ -425,6 +436,7 @@ impl App {
             } else if ui.button("Отключиться").on_hover_text("Снять хуки и освободить драйвер").clicked() {
                 let _ = self.live.tx.send(Command::Disconnect);
                 self.live_connected = false;
+                self.world = World::new();
                 self.live_info.clear();
                 self.report(false, "Отключение…");
             }
@@ -512,6 +524,7 @@ impl App {
         }
     }
 
+
     fn note(&self, packet: &Packet) -> Option<&lu4_debug::annotations::Note> {
         self.settings.notes[packet.direction.index()].get(&packet.bytes[0])
     }
@@ -528,6 +541,207 @@ impl App {
                 false
             }
         }
+    }
+
+    fn radar(&mut self, ctx: &egui::Context) {
+        if !self.show_radar {
+            return;
+        }
+        let mut open = self.show_radar;
+        egui::Window::new("Радар")
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(false)
+            .default_width(300.0)
+            .default_pos([40.0, 140.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Радиус");
+                    ui.add(
+                        egui::DragValue::new(&mut self.radar_radius)
+                            .range(200.0..=10000.0)
+                            .speed(50.0)
+                            .suffix(" ед."),
+                    );
+                });
+                let radius = self.radar_radius.max(1.0);
+                ui.colored_label(
+                    MUTED,
+                    format!(
+                        "Сущностей: {} · цель: {}",
+                        self.world.entities.len(),
+                        if self.world.target_id == 0 {
+                            "—".to_string()
+                        } else {
+                            format!("#{}", self.world.target_id)
+                        }
+                    ),
+                );
+                ui.separator();
+
+                let size = egui::vec2(280.0, 280.0);
+                let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
+                let rect = response.rect;
+                let painter = painter.with_clip_rect(rect);
+                let center = rect.center();
+                let half = (rect.width().min(rect.height()) * 0.5 - 6.0).max(10.0);
+                let scale = half / radius;
+
+                painter.rect_filled(rect, 6.0, Color32::from_rgb(9, 13, 22));
+                painter.rect_stroke(rect, 6.0, (1.0, BORDER));
+                for k in 1..=3 {
+                    let r = half * k as f32 / 3.0;
+                    painter.circle_stroke(
+                        center,
+                        r,
+                        (1.0, Color32::from_rgba_unmultiplied(60, 78, 105, 90)),
+                    );
+                }
+                painter.line_segment(
+                    [
+                        center - egui::vec2(half, 0.0),
+                        center + egui::vec2(half, 0.0),
+                    ],
+                    (1.0, Color32::from_rgba_unmultiplied(60, 78, 105, 70)),
+                );
+                painter.line_segment(
+                    [
+                        center - egui::vec2(0.0, half),
+                        center + egui::vec2(0.0, half),
+                    ],
+                    (1.0, Color32::from_rgba_unmultiplied(60, 78, 105, 70)),
+                );
+
+                let Some((sx, sy, _sz)) = self.world.self_pos else {
+                    painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        "нет позиции",
+                        egui::FontId::proportional(14.0),
+                        MUTED,
+                    );
+                    return;
+                };
+
+                let self_id = self.world.self_id;
+                let target_id = self.world.target_id;
+                let entities = self.world.nearby(radius);
+                let mut points: Vec<(egui::Pos2, &lu4_debug::world::Entity, f32)> =
+                    Vec::with_capacity(entities.len());
+                for e in entities {
+                    if e.object_id == self_id || (self_id == 0 && e.object_id == 0) {
+                        continue;
+                    }
+                    let dx = (e.x - sx) as f32 * scale;
+                    let dy = (e.y - sy) as f32 * scale;
+                    let pos = center + egui::vec2(dx, -dy);
+                    if !rect.contains(pos) {
+                        continue;
+                    }
+                    points.push((pos, e, (dx * dx + dy * dy).sqrt()));
+                }
+
+                // свой персонаж в центре
+                painter.circle_filled(center, 5.0, MINT);
+                painter.circle_stroke(center, 7.0, (1.5, MINT.gamma_multiply(0.6)));
+                painter.text(
+                    center + egui::vec2(9.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!("вы ({sx},{sy})"),
+                    egui::FontId::monospace(9.0),
+                    MINT,
+                );
+
+                let font = egui::FontId::monospace(9.0);
+                for (pos, e, _dist) in &points {
+                    let is_target = target_id != 0 && e.object_id == target_id;
+                    let color = if is_target {
+                        Color32::from_rgb(255, 120, 80)
+                    } else if e.attackable {
+                        Color32::LIGHT_RED
+                    } else {
+                        BLUE
+                    };
+                    let r = if is_target { 5.0 } else { 3.5 };
+                    painter.circle_filled(*pos, r, color);
+                    if is_target {
+                        painter.circle_stroke(*pos, r + 3.0, (1.5, color));
+                    }
+                    if let (Some(hp), Some(max_hp)) = (e.hp, e.max_hp) {
+                        if max_hp > 0 {
+                            let frac = (hp as f32 / max_hp as f32).clamp(0.0, 1.0);
+                            let bar = egui::Rect::from_min_size(
+                                *pos + egui::vec2(-8.0, -10.0),
+                                egui::vec2(16.0, 3.0),
+                            );
+                            painter.rect_filled(bar, 1.0, Color32::from_rgb(40, 50, 66));
+                            let fill = egui::Rect::from_min_size(
+                                bar.min,
+                                egui::vec2(16.0 * frac, 3.0),
+                            );
+                            painter.rect_filled(fill, 1.0, if frac > 0.5 { MINT } else { Color32::from_rgb(255, 177, 75) });
+                        }
+                    }
+                    if is_target || e.attackable {
+                        painter.text(
+                            *pos + egui::vec2(6.0, -4.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            format!("{} t{}", e.object_id, e.template_id),
+                            font.clone(),
+                            color,
+                        );
+                    }
+                }
+
+                // подсказка при наведении на ближайшую точку
+                let hovered = response.hover_pos().and_then(|p| {
+                    points
+                        .iter()
+                        .filter(|(pos, _, _)| pos.distance(p) <= 9.0)
+                        .min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p)))
+                });
+                if let Some((pos, e, _)) = hovered {
+                    let dist = (((e.x - sx) as f32).powi(2) + ((e.y - sy) as f32).powi(2)).sqrt();
+                    let hp = match (e.hp, e.max_hp) {
+                        (Some(h), Some(m)) => format!("{h}/{m}"),
+                        (Some(h), None) => h.to_string(),
+                        _ => "—".to_string(),
+                    };
+                    let text = format!(
+                        "object_id: {}\ntemplate_id: {}\nHP: {}\nдистанция: {:.0}\nпозиция: ({}, {}, {})\nattackable: {}{}",
+                        e.object_id,
+                        e.template_id,
+                        hp,
+                        dist,
+                        e.x,
+                        e.y,
+                        e.z,
+                        e.attackable,
+                        if e.object_id == target_id { "\nЦЕЛЬ" } else { "" },
+                    );
+                    let _ = pos;
+                    response.clone().on_hover_ui_at_pointer(|ui| {
+                        ui.label(RichText::new(text).monospace().size(12.0));
+                    });
+                }
+
+                if let Some((_, t, _)) = points.iter().find(|(_, e, _)| e.object_id == target_id) {
+                    ui.separator();
+                    let hp = match (t.hp, t.max_hp) {
+                        (Some(h), Some(m)) => format!("{h}/{m}"),
+                        (Some(h), None) => h.to_string(),
+                        _ => "—".to_string(),
+                    };
+                    ui.colored_label(
+                        Color32::from_rgb(255, 120, 80),
+                        format!(
+                            "Цель #{} · template {} · HP {} · ({},{},{})",
+                            t.object_id, t.template_id, hp, t.x, t.y, t.z
+                        ),
+                    );
+                }
+            });
+        self.show_radar = open;
     }
 
     fn show_editor(&mut self, ctx: &egui::Context) {
@@ -640,6 +854,7 @@ impl App {
         self.editor = None;
         self.playing = false;
         self.session = Arc::default();
+        self.world = World::new();
     }
 
     fn poll(&mut self) {
@@ -956,6 +1171,7 @@ impl eframe::App for App {
                             !self.log.failed,
                             egui::Checkbox::new(&mut self.show_log, "Лог"),
                         );
+                        ui.checkbox(&mut self.show_radar, "Радар");
                         ui.colored_label(
                             MUTED,
                             format!(
@@ -1245,6 +1461,7 @@ impl eframe::App for App {
                 });
             });
         self.show_editor(ctx);
+        self.radar(ctx);
         if self.job.is_some() || self.playing || self.live_connected {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1333,6 +1550,10 @@ fn main() -> eframe::Result<()> {
                 target_xyz: [0; 3],
                 raw_hex: String::new(),
                 client_path: "L:\\l2\\lu4\\Liberta Ultimata 4\\lu4.exe".into(),
+                world: World::new(),
+                show_radar: true,
+                radar_radius: 1500.0,
+                started: Instant::now(),
             }))
         }),
     )

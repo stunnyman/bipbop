@@ -12,5 +12,6 @@ pub mod packets;
 pub mod parsers;
 pub mod resolve;
 pub mod session_log;
+pub mod world;
 
 pub mod kinds;
