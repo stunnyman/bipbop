@@ -635,7 +635,26 @@ fn send_frame(c: &mut Connection, payload: &[u8], ev: &Sender<Event>) {
         let ctr0 = c.game.u64(conn + CONN_SEND_CTR as u64).ok();
         (conn, dec, ctr0)
     });
+    let claimed_before = c.game.u32(st.ctx + CTX_SEND_OK2 as u64).ok();
+    let returned_before = c.game.u32(st.ctx + CTX_SEND_OK as u64).ok();
     let result = live::send_sealed(&mut c.game, st.ctx, &frame, conn, false);
+    let claimed_after = c.game.u32(st.ctx + CTX_SEND_OK2 as u64).ok();
+    let returned_after = c.game.u32(st.ctx + CTX_SEND_OK as u64).ok();
+    let trigger = c.game.u32(st.ctx + CTX_TRIGGER as u64).ok();
+    let timeout_count = c.game.u32(st.ctx + CTX_TIMEOUTS as u64).ok();
+    let outcome = match &result {
+        Ok(res) => format!(
+            "ack={} phase={} err={} ret={}/{} elapsed_ms={:.1} ok={}",
+            res.ack, res.phase, res.err, res.send_ret, frame.len(), res.dt_ms, res.ok
+        ),
+        Err(err) => format!("error={err}"),
+    };
+    let _ = ev.send(Event::Log(
+        false,
+        format!(
+            "send-ctx: {outcome} trigger={trigger:?} claimed={claimed_before:?}->{claimed_after:?} returned={returned_before:?}->{returned_after:?} hook_timeouts={timeout_count:?}"
+        ),
+    ));
     match result {
         Ok(res) => {
             if let Some((conn, dec, ctr0)) = diag {
