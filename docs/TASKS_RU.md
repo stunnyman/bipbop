@@ -71,9 +71,12 @@
 
 ## Задача 3. Действия: цель, атака, скилл
 
-- [ ] Портировать в Rust `packets.rs`: `build_target (0x0F)`, `build_attack (0x10)`, при необходимости `build_move (0x0C)`.
-- [ ] Команды воркера: «выбрать цель», «атаковать цель», «каст по цели/скиллу».
-- [ ] Валидация длины/координат, эхо C2S в ленту, троттлинг.
+### Задача 3 — выполнено и в `main` (2026-12-23, коммиты `d83340a`, `9ffad43`)
+- `packets.rs`: `build_target (0x0F)`, `build_attack (0x10)`, `build_move (0x0C)`; `build_use_skill_checked`.
+- `live_worker.rs`: команды `Target`, `Attack`, `CastAt`, `Move` (с очередью/троттлингом).
+- `actions.rs`: разбор C2S для target/attack/move/cast.
+- `main.rs`: поля ID/XYZ цели и кнопки «выбрать цель» / «атаковать цель» / каст по цели.
+- Ветка `1223_t3` влита в `main` fast-forward; поверх неё добавлен коммит `2189ee5` (модель мира + радар). `cargo test --offline` — 37 passed, `cargo build --offline --bin lu4-debug` — OK.
 
 ## Задача 4. Простой боевой цикл
 
