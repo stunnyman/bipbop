@@ -26,7 +26,10 @@ pub fn build_chat(message: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 pub fn build_use_skill(id: u32) -> Vec<u8> {
-    build_use_skill_checked(id).expect("фиксированный размер")
+    let mut data = [0; 10];
+    data[0] = C2S_USE_SKILL;
+    data[1..5].copy_from_slice(&id.to_le_bytes());
+    build_frame(&data).expect("фиксированный размер")
 }
 
 /// UseMagicSkill (0x39) с явной проверкой skill_id (0 — невалидный ID).
