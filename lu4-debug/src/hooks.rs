@@ -310,8 +310,21 @@ pub fn pick_region(g: &mut Game, need: usize, executable: bool, writable: bool, 
             .region_info(addr)
             .map(|(b, s, p, _)| format!("base={b:#x} size={s:#x} prot={p:#x}"))
             .unwrap_or_else(|| "region_info=None".into());
-        let zero = g.read_robust(addr, 16).map(|d| d.len() == 16 && d.iter().all(|&b| b == 0)).unwrap_or(false);
-        diag.push(format!("{addr:#x} ({prot}, zero={zero})"));
+        let strict = read_strict(g, addr, need);
+        let (read_ok, zero) = match &strict {
+            Some(d) => (true, d.iter().all(|&b| b == 0)),
+            None => (false, false),
+        };
+        let first_nonzero = strict
+            .as_ref()
+            .and_then(|d| d.iter().position(|&b| b != 0))
+            .map(|i| format!("{i:#x}"))
+            .unwrap_or_else(|| "—".into());
+        let p = g.region_info(addr).map(|(_, _, p, _)| p & 0xFF).unwrap_or(0);
+        diag.push(format!(
+            "{addr:#x} ({prot}, read_ok={read_ok}, zero={zero}, first_nonzero={first_nonzero}, probe_skipped={})",
+            p == 0x20
+        ));
     }
     if !executable && writable {
         // ctx: если в секциях нет подходящего окна нулей — выделяем память в процессе игры
