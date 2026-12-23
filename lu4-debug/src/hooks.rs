@@ -167,7 +167,7 @@ fn live_candidate_rvas(g: &mut Game, need: usize, executable: bool, writable: bo
         while off < vsize as u64 {
             let chunk = LIVE_SCAN_CHUNK.min(vsize as u64 - off);
             let want = chunk as usize + need - 1;
-            let Some(data) = g.read(lo + off, want) else {
+            let Some(data) = g.read_robust(lo + off, want) else {
                 off += chunk;
                 continue;
             };
