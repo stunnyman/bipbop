@@ -118,8 +118,14 @@ fn read_strict(g: &mut Game, addr: u64, size: usize) -> Option<Vec<u8>> {
 
 /// Свободный регион: нули или (для кода) 0xCC-заполнение, как в Python _check_free.
 fn check_free(g: &mut Game, addr: u64, size: usize, probe: bool, executable: bool) -> bool {
+    if size == 0 {
+        return false;
+    }
     // 1. все байты должны реально читаться и быть нулевыми (или 0xCC для кода)
     let Some(data) = read_strict(g, addr, size) else { return false };
+    if data.len() != size {
+        return false;
+    }
     let zero = data.iter().all(|&b| b == 0);
     let int3 = executable && data.iter().all(|&b| b == 0xCC);
     if !(zero || int3) {
