@@ -656,7 +656,30 @@ impl Game {
     }
 
     pub fn read(&mut self, addr: u64, size: usize) -> Option<Vec<u8>> {
-        self.drv.read(self.pid, addr, size)
+        if let Some(d) = self.drv.read(self.pid, addr, size) {
+            return Some(d);
+        }
+        // Как в Python mhy.Game.read: user_read мог не пройти на части страниц —
+        // читаем постранично, с запасным путём через kread (MmCopyMemory).
+        let page = 0x1000usize;
+        let mut out = Vec::with_capacity(size);
+        let mut cur = addr;
+        let mut left = size;
+        while left > 0 {
+            let n = (page - (cur as usize % page)).min(left);
+            let chunk = self
+                .drv
+                .read(self.pid, cur, n)
+                .or_else(|| self.drv.kread(cur, n));
+            let d = chunk?;
+            if d.len() != n {
+                return None;
+            }
+            out.extend_from_slice(&d);
+            cur += n as u64;
+            left -= n;
+        }
+        Some(out)
     }
     pub fn must_read(&mut self, addr: u64, size: usize) -> Result<Vec<u8>, String> {
         self.read(addr, size).ok_or_else(|| format!("read failed @ {addr:#x} ({size:#x})"))

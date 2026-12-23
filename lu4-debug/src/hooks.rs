@@ -110,33 +110,19 @@ pub fn debug_candidates(g: &mut Game, need: usize, executable: bool) -> Vec<(u64
 }
 
 /// Строгое чтение: все страницы диапазона должны реально прочитаться (без подстановки нулей).
+/// Использует Game::read (user_read + постраничный fallback на kread, как в Python).
 fn read_strict(g: &mut Game, addr: u64, size: usize) -> Option<Vec<u8>> {
-    if let Some(d) = g.read(addr, size) {
-        if d.len() == size {
-            return Some(d);
-        }
-    }
-    let page = 0x1000usize;
-    let mut out = Vec::with_capacity(size);
-    let mut cur = addr;
-    let mut left = size;
-    while left > 0 {
-        let n = page.min(left);
-        let d = g.read(cur, n)?;
-        if d.len() != n {
-            return None;
-        }
-        out.extend_from_slice(&d);
-        cur += n as u64;
-        left -= n;
-    }
-    Some(out)
+    let d = g.read(addr, size)?;
+    (d.len() == size).then_some(d)
 }
 
-fn check_free(g: &mut Game, addr: u64, size: usize, probe: bool) -> bool {
-    // 1. все байты должны реально читаться и быть нулевыми
+/// Свободный регион: нули или (для кода) 0xCC-заполнение, как в Python _check_free.
+fn check_free(g: &mut Game, addr: u64, size: usize, probe: bool, executable: bool) -> bool {
+    // 1. все байты должны реально читаться и быть нулевыми (или 0xCC для кода)
     let Some(data) = read_strict(g, addr, size) else { return false };
-    if data.iter().any(|&b| b != 0) {
+    let zero = data.iter().all(|&b| b == 0);
+    let int3 = executable && data.iter().all(|&b| b == 0xCC);
+    if !(zero || int3) {
         return false;
     }
     // 2. страница(ы) должны быть реально записываемыми (проверка записью с восстановлением),
@@ -181,19 +167,20 @@ fn live_candidate_rvas(g: &mut Game, need: usize, executable: bool, writable: bo
         while off < vsize as u64 {
             let chunk = LIVE_SCAN_CHUNK.min(vsize as u64 - off);
             let want = chunk as usize + need - 1;
-            let Some(data) = g.read_robust(lo + off, want) else {
+            let Some(data) = g.read(lo + off, want) else {
                 off += chunk;
                 continue;
             };
             let limit = data.len();
             let mut i = 0usize;
             while i < limit {
-                if data[i] != 0 {
+                let b = data[i];
+                if b != 0 && !(executable && b == 0xCC) {
                     i += 1;
                     continue;
                 }
                 let s = i;
-                while i < limit && data[i] == 0 {
+                while i < limit && data[i] == b {
                     i += 1;
                 }
                 let len = (i - s) as u64;
@@ -250,12 +237,13 @@ fn offline_candidates(g: &mut Game, need: usize, executable: bool, writable: boo
             }
             let mut i = 0usize;
             while i < buf.len() {
-                if buf[i] != 0 {
+                let b = buf[i];
+                if b != 0 && !(executable && b == 0xCC) {
                     i += 1;
                     continue;
                 }
                 let s = i;
-                while i < buf.len() && buf[i] == 0 {
+                while i < buf.len() && buf[i] == b {
                     i += 1;
                 }
                 let len = (i - s) as u64;
@@ -287,7 +275,7 @@ pub fn pick_region(g: &mut Game, need: usize, executable: bool, writable: bool, 
         if !live_protect_ok(g, addr, need, executable) {
             continue;
         }
-        if check_free(g, addr, need, probe) {
+        if check_free(g, addr, need, probe, executable) {
             return Ok(addr);
         }
     }
@@ -296,7 +284,7 @@ pub fn pick_region(g: &mut Game, need: usize, executable: bool, writable: bool, 
         if !live_protect_ok(g, addr, need, executable) {
             continue;
         }
-        if check_free(g, addr, need, probe) {
+        if check_free(g, addr, need, probe, executable) {
             return Ok(addr);
         }
     }
@@ -311,18 +299,25 @@ pub fn pick_region(g: &mut Game, need: usize, executable: bool, writable: bool, 
             .map(|(b, s, p, _)| format!("base={b:#x} size={s:#x} prot={p:#x}"))
             .unwrap_or_else(|| "region_info=None".into());
         let strict = read_strict(g, addr, need);
-        let (read_ok, zero) = match &strict {
-            Some(d) => (true, d.iter().all(|&b| b == 0)),
-            None => (false, false),
+        let (read_ok, zero, int3) = match &strict {
+            Some(d) => (
+                true,
+                d.iter().all(|&b| b == 0),
+                executable && d.iter().all(|&b| b == 0xCC),
+            ),
+            None => (false, false, false),
         };
         let first_nonzero = strict
             .as_ref()
-            .and_then(|d| d.iter().position(|&b| b != 0))
+            .and_then(|d| {
+                d.iter()
+                    .position(|&b| b != 0 && !(executable && b == 0xCC))
+            })
             .map(|i| format!("{i:#x}"))
             .unwrap_or_else(|| "—".into());
         let p = g.region_info(addr).map(|(_, _, p, _)| p & 0xFF).unwrap_or(0);
         diag.push(format!(
-            "{addr:#x} ({prot}, read_ok={read_ok}, zero={zero}, first_nonzero={first_nonzero}, probe_skipped={})",
+            "{addr:#x} ({prot}, read_ok={read_ok}, zero={zero}, int3={int3}, first_nonzero={first_nonzero}, probe_skipped={})",
             p == 0x20
         ));
     }
