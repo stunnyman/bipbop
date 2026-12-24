@@ -221,6 +221,10 @@ ctx_imm:
     xor     r9d, r9d
     mov     rax, qword [rbx + CTX_SEL_FN]
     sub     rsp, 0x20
+    ; Type1 зовёт send+5 и пропускает первый 5-байтовый mov [rsp+8],rbx;
+    ; send сохраняет rbx в [rsp_entry+8] = [rsp+0x20] до sub. Кладём ctx туда,
+    ; иначе send вернёт мусор в rbx и упадёт на [rbx+0x58].
+    mov     qword [rsp + 0x20], rbx
     call    rax
     add     rsp, 0x20
     mov     dword [rbx + CTX_RET], eax
