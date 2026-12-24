@@ -161,3 +161,15 @@ RVA `0x136a540`: `GetForegroundWindow()` сравнивает с `[rbx+0x28]` (H
 - ChatGPT-сабагенты (3 запуска) падали с `ChatGPT sign-in has expired or was
   revoked`; затем openai-модели пропали из каталога (`models` вернул 0).
   После возврата подписки нужно перелогиниться/перезапустить ChatGPT-сабагента.
+
+## 5. Что сделано в этой сборке (build _2)
+
+- `lu4-debug/src/active.rs`: `patch_foreground(g)` ищет AOB
+  `48 83 EC 28 FF 15 ... 48 8B C8 48 8D 54 24 30 FF` и пишет `B0 01 C3`
+  (`mov al,1; ret`) в `IsThisApplicationForeground`; `restore` возвращает
+  исходные байты.
+- `live_worker.rs`: при подключении патч ставится, при отключении/выходе
+  снимается; постоянный `ensure_active`/`SetForegroundWindow` убран, перед
+  отправкой окно больше не активируется.
+- Сборка: `lu4-debug_2.exe` (`builds/active-window-patch-20261225_2`),
+  коммит `ec35d1b`.
