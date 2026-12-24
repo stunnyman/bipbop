@@ -1,0 +1,12 @@
+{
+    "schema_version": 2,
+    "commit": "1dc506e16a3b86ac1ee64af69a16ca01ae2ef405",
+    "indexed_at": "2026-12-24T00:11:26Z",
+    "project": "L-re-bipbop",
+    "nodes": 1742,
+    "edges": 6031,
+    "original_size": 7667712,
+    "compressed_size": 1067736,
+    "compression_level": 9,
+    "reconcile_basis": "git-clean-head"
+}
