@@ -671,6 +671,10 @@ fn send_frame_inner(
         (conn, dec, ctr0)
     });
     let mode = live::auto_mode(payload);
+    // Псевдо-активное окно: в фоне игра может не вызывать Connection::Send;
+    // перед отправкой возвращаем фокус/восстанавливаем свёрнутое окно.
+    let win = crate::window::ensure_active_log(c.game.pid);
+    let _ = ev.send(Event::Log(false, win));
     let claimed_before = c.game.u32(st.ctx + CTX_SEND_OK2 as u64).ok();
     let returned_before = c.game.u32(st.ctx + CTX_SEND_OK as u64).ok();
     let result = if mode == "type1" {

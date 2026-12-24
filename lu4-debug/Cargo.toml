@@ -9,6 +9,11 @@ path = "src/bin/live_smoke.rs"
 test = false
 
 [[bin]]
+name = "live_win"
+path = "src/bin/live_win.rs"
+test = false
+
+[[bin]]
 name = "lu4-debug"
 path = "src/main.rs"
 test = false
@@ -17,7 +22,7 @@ test = false
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 eframe = { version = "=0.29.1", default-features = false, features = ["glow", "default_fonts"] }
-windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Kernel", "Win32_System_ProcessStatus", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Controls_Dialogs", "Win32_System_Threading", "Wdk_System_Threading"] }
+windows-sys = { version = "=0.59.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Kernel", "Win32_System_ProcessStatus", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Wdk_System_Threading"] }
 
 
 
