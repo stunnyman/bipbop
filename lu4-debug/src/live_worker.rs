@@ -145,6 +145,7 @@ struct Connection {
     recv: Option<RxState>,
     conn: Option<u64>,
     paused: bool,
+    fg_patch: Option<(u64, Vec<u8>)>,
 }
 
 fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
@@ -160,7 +161,7 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
     };
     let mut live: Option<Connection> = None;
     let mut last_status = Instant::now() - Duration::from_secs(10);
-    let mut last_focus = Instant::now() - Duration::from_secs(10);
+    let last_focus = Instant::now() - Duration::from_secs(10);
     let mut cached_status = status();
     let mut burst: Option<(std::collections::VecDeque<String>, Instant)> = None;
     // Очередь действий (цель/атака/каст/движение) с общим троттлингом.
@@ -294,6 +295,9 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
             }
             Ok(Command::Disconnect) => {
                 if let Some(mut c) = live.take() {
+                    if let Some((addr, orig)) = c.fg_patch.take() {
+                        crate::active::restore(&mut c.game, addr, &orig);
+                    }
                     if let Some(st) = &c.send {
                         if let Err(e) = hooks::uninstall_send(&mut c.game, st) {
                             let _ = ev.send(Event::Log(true, format!("Снятие send-хука: {e}")));
@@ -446,19 +450,9 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
                 let _ = ev.send(Event::Status(cached_status.clone()));
             }
         }
-        // псевдо-активное окно: как ensureActive в herzbot — если фокус ушёл с
-        // окна игры, возвращаем его (проверка раз в ~200 мс, пока подключено).
-        if let Some(c) = live.as_ref() {
-            if !c.paused && last_focus.elapsed() >= Duration::from_millis(200) {
-                last_focus = Instant::now();
-                let pid = c.game.pid;
-                if !crate::window::is_active(pid) {
-                    // как ensureActive в herzbot: фокус ушёл с окна игры — вернуть
-                    let line = crate::window::ensure_active_log(pid);
-                    let _ = ev.send(Event::Log(false, line));
-                }
-            }
-        }
+        // активное окно: игру считаем foreground патчем IsThisApplicationForeground
+        // (src/active.rs), реальный фокус не трогаем и окно не активируем.
+        let _ = &last_focus;
         // приём S2C
         if let Some(c) = live.as_mut() {
             if !c.paused {
@@ -497,6 +491,9 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
     }
     // при выходе аккуратно снимаем хуки
     if let Some(mut c) = live.take() {
+        if let Some((addr, orig)) = c.fg_patch.take() {
+            crate::active::restore(&mut c.game, addr, &orig);
+        }
         if let Some(st) = &c.send {
             let _ = hooks::uninstall_send(&mut c.game, st);
         }
@@ -564,6 +561,19 @@ fn connect(pid: u32, ev: &Sender<Event>) -> Result<Connection, String> {
         false,
         format!("send-хук: hook={:#x} cave={:#x} ctx={:#x}", send.hook, send.cave, send.ctx),
     ));
+    let fg_patch = match crate::active::patch_foreground(&mut game) {
+        Ok((addr, orig)) => {
+            let _ = ev.send(Event::Log(
+                false,
+                format!("active-window: IsThisApplicationForeground @ {addr:#x} -> mov al,1; ret (фокус не трогаем)"),
+            ));
+            Some((addr, orig))
+        }
+        Err(e) => {
+            let _ = ev.send(Event::Log(true, format!("active-window: {e} (окно не активируем)")));
+            None
+        }
+    };
     let _ = ev.send(Event::Log(false, "Установка recv-хука…".into()));
     let recv = hooks::install_recv(&mut game, false)?;
     let _ = ev.send(Event::Log(
@@ -571,7 +581,7 @@ fn connect(pid: u32, ev: &Sender<Event>) -> Result<Connection, String> {
         format!("recv-хук: hook={:#x} cave={:#x} ctx={:#x}", recv.hook, recv.cave, recv.ctx),
     ));
     let conn = socket.ok().map(|(_, c, _)| c).or_else(|| hooks::load_send_state().map(|s| s.conn).filter(|&c| c != 0));
-    Ok(Connection { game, send: Some(send), recv: Some(recv), conn, paused: false })
+    Ok(Connection { game, send: Some(send), recv: Some(recv), conn, paused: false, fg_patch })
 }
 
 fn drain_records(c: &mut Connection) -> Result<Vec<(bool, Vec<u8>)>, String> {
@@ -685,10 +695,6 @@ fn send_frame_inner(
         (conn, dec, ctr0)
     });
     let mode = live::auto_mode(payload);
-    // Псевдо-активное окно: в фоне игра может не вызывать Connection::Send;
-    // перед отправкой возвращаем фокус/восстанавливаем свёрнутое окно.
-    let win = crate::window::ensure_active_log(c.game.pid);
-    let _ = ev.send(Event::Log(false, win));
     let claimed_before = c.game.u32(st.ctx + CTX_SEND_OK2 as u64).ok();
     let returned_before = c.game.u32(st.ctx + CTX_SEND_OK as u64).ok();
     let result = if mode == "type1" {
