@@ -13,6 +13,7 @@ pub mod parsers;
 pub mod resolve;
 pub mod session_log;
 mod send_log;
+pub mod type1;
 pub mod world;
 
 pub mod kinds;

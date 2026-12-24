@@ -118,6 +118,7 @@ pub struct SendResult {
     pub phase: u32,
     pub err: u32,
     pub went: bool,
+    pub mode: &'static str,
 }
 
 fn put_u32(g: &mut Game, addr: u64, v: u32) -> Result<(), String> {
@@ -135,7 +136,13 @@ fn put_u64(g: &mut Game, addr: u64, v: u64) -> Result<(), String> {
     }
 }
 
-pub fn send(g: &mut Game, ctx: u64, frame: &[u8]) -> Result<SendResult, String> {
+pub fn send(
+    g: &mut Game,
+    ctx: u64,
+    frame: &[u8],
+    mode: &'static str,
+    trig_off: usize,
+) -> Result<SendResult, String> {
     if frame.len() > MAX_FRAME {
         return Err(format!("фрейм {} больше предела", frame.len()));
     }
@@ -150,7 +157,7 @@ pub fn send(g: &mut Game, ctx: u64, frame: &[u8]) -> Result<SendResult, String> 
     put_u32(g, ctx + CTX_SEND_RET as u64, 0)?;
     put_u32(g, ctx + CTX_PHASE as u64, 2)?;
     let t0 = Instant::now();
-    put_u32(g, ctx + CTX_TRIGGER as u64, 1)?;
+    put_u32(g, ctx + trig_off as u64, 1)?;
     while t0.elapsed().as_secs_f64() < ACK_TIMEOUT_S {
         let ack = g.u32(ctx + CTX_ACK as u64)?;
         let trig = g.u32(ctx + CTX_TRIGGER as u64)?;
@@ -173,6 +180,7 @@ pub fn send(g: &mut Game, ctx: u64, frame: &[u8]) -> Result<SendResult, String> 
         phase: g.u32(ctx + CTX_PHASE as u64)?,
         err: g.u32(ctx + CTX_PHASE2_ERR as u64)?,
         went,
+        mode,
     })
 }
 
@@ -204,17 +212,125 @@ pub fn seal_python(g: &mut Game, conn: u64, frame: &[u8]) -> Result<Vec<u8>, Str
     Err("счётчик conn+0x60 не стабилен".into())
 }
 
+/// Режим отправки как у herzbot: auto → Type2 для {0x0C,0x23,0x42,0x45} и 0xD0:sub=0x63,
+/// остальные — Type1.
+pub fn auto_mode(payload: &[u8]) -> &'static str {
+    let op = payload.first().copied().unwrap_or(0);
+    let type2 = matches!(op, 0x0C | 0x23 | 0x42 | 0x45)
+        || (op == 0xD0 && payload.len() >= 3 && u16::from_le_bytes([payload[1], payload[2]]) == 0x63);
+    if type2 { "type2" } else { "type1" }
+}
+
+/// Type1: payload шифрует ядро (IOCTL 0x221ac4: inner XOR + RC4 state#1 + сдвиг conn+0x60),
+/// затем шеллкод шлёт фрейм через send+5 (в обход AC-хука). Триггер — ctx+0.
+pub fn send_t1(
+    g: &mut Game,
+    ctx: u64,
+    frame: &[u8],
+    conn: u64,
+    bias: i64,
+) -> Result<SendResult, String> {
+    if frame.len() > MAX_FRAME {
+        return Err(format!("фрейм {} больше предела", frame.len()));
+    }
+    let payload_len = frame.len() - 2;
+    put_u64(g, ctx + CTX_BUF_PTR as u64, ctx + CTX_FRAME as u64)?;
+    let before = g.u32(ctx + CTX_SEND_OK as u64)?;
+    if !g.write(ctx + CTX_FRAME as u64, frame) {
+        return Err(format!("запись фрейма не прошла @ {:#x}", ctx + CTX_FRAME as u64));
+    }
+    put_u32(g, ctx + CTX_LEN as u64, frame.len() as u32)?;
+    put_u32(g, ctx + CTX_ACK as u64, 0)?;
+    put_u32(g, ctx + CTX_PHASE2_ERR as u64, 0)?;
+    put_u32(g, ctx + CTX_SEND_RET as u64, 0)?;
+    put_u32(g, ctx + CTX_PHASE as u64, 0)?;
+    let t0 = Instant::now();
+    put_u32(g, ctx + CTX_TYPEFLAG as u64, 1)?; // Type1 trigger
+    // фаза 1: ждём ack==1 (шеллкод забрал триггер)
+    while t0.elapsed().as_secs_f64() < ACK_TIMEOUT_S {
+        let ack = g.u32(ctx + CTX_ACK as u64)?;
+        if ack == 5 {
+            break;
+        }
+        if ack == 1 {
+            break;
+        }
+        if g.u32(ctx + CTX_TYPEFLAG as u64)? == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ack1 = g.u32(ctx + CTX_ACK as u64)?;
+    if ack1 == 1 {
+        // продлеваем ожидание в шеллкоде, пока шифруем
+        put_u32(g, ctx + CTX_PHASE as u64, 1)?;
+        // шифруем payload (ctx+0x302) длиной payload_len, key-блок conn+0x57
+        crate::type1::encrypt_t1(
+            g,
+            ctx + CTX_FRAME as u64 + 2,
+            payload_len as u32,
+            conn + CONN_SEND_KEY as u64 - 1, // conn+0x57
+            bias,
+        )?;
+        put_u32(g, ctx + CTX_PHASE as u64, 2)?;
+        // фаза 2: ждём завершения send
+        let t1 = Instant::now();
+        while t1.elapsed().as_secs_f64() < ACK_TIMEOUT_S {
+            let ack = g.u32(ctx + CTX_ACK as u64)?;
+            let trig = g.u32(ctx + CTX_TYPEFLAG as u64)?;
+            if ack == 0 && trig == 0 && g.u32(ctx + CTX_SEND_OK as u64)? != before {
+                break;
+            }
+            if ack == 0 && trig == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    let ret = i32::from_le_bytes(g.must_read(ctx + CTX_SEND_RET as u64, 4)?.try_into().unwrap());
+    let went = g.u32(ctx + CTX_SEND_OK as u64)? != before;
+    Ok(SendResult {
+        ok: ret == frame.len() as i32 && went,
+        send_ret: ret,
+        dt_ms: dt * 1000.0,
+        ack: g.u32(ctx + CTX_ACK as u64)?,
+        phase: g.u32(ctx + CTX_PHASE as u64)?,
+        err: g.u32(ctx + CTX_PHASE2_ERR as u64)?,
+        went,
+        mode: "type1",
+    })
+}
+
 /// shell-режим: шеллкод сам зовёт encryptFn игры (conn пишется в ctx+CTX_REALCONN).
 pub fn send_sealed(g: &mut Game, ctx: u64, frame: &[u8], conn: Option<u64>, python_mode: bool) -> Result<SendResult, String> {
     if python_mode {
         let conn = conn.ok_or("для python-режима нужен conn")?;
         let sealed = seal_python(g, conn, frame)?;
-        return send(g, ctx, &sealed);
+        return send(g, ctx, &sealed, "type2", CTX_TRIGGER);
     }
     if let Some(conn) = conn {
         if conn != 0 {
             put_u64(g, ctx + CTX_REALCONN as u64, conn)?;
         }
     }
-    send(g, ctx, frame)
+    send(g, ctx, frame, "type2", CTX_TRIGGER)
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::auto_mode;
+
+    #[test]
+    fn herzbot_auto_mask() {
+        for op in [0x0C, 0x23, 0x42, 0x45] {
+            assert_eq!(auto_mode(&[op, 0, 0]), "type2", "op {op:#x}");
+        }
+        assert_eq!(auto_mode(&[0xD0, 0x63, 0x00]), "type2");
+        assert_eq!(auto_mode(&[0xD0, 0x64, 0x00]), "type1");
+        assert_eq!(auto_mode(&[0xD0]), "type1");
+        for op in [0x0E, 0x0F, 0x10, 0x39] {
+            assert_eq!(auto_mode(&[op]), "type1", "op {op:#x}");
+        }
+    }
 }

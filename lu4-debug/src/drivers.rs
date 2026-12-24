@@ -230,6 +230,33 @@ impl HerzDrv {
         let size = u64::from_le_bytes(out[INTELKIT_MODULE_SIZE_OFF..INTELKIT_MODULE_SIZE_OFF + 8].try_into().ok()?);
         (base != 0 && size != 0).then_some((base, size))
     }
+
+    /// Type1: in-place inner XOR + RC4 state#1 + сдвиг conn+0x60 (IOCTL 0x221ac4).
+    /// `key17` — указатель на key-блок (conn+0x57) в процессе игры,
+    /// `state1` — kernel VA состояния RC4 state#1.
+    pub fn encrypt_t1(
+        &mut self,
+        pid: u32,
+        payload: u64,
+        len: u32,
+        key17: u64,
+        state1: u64,
+        bias: i64,
+    ) -> Option<u64> {
+        let mut req = [0u8; 0xc0];
+        req[0..8].copy_from_slice(&(pid as u64).to_le_bytes());
+        req[8..16].copy_from_slice(&payload.to_le_bytes());
+        req[16..20].copy_from_slice(&len.to_le_bytes());
+        req[0x18..0x20].copy_from_slice(&key17.to_le_bytes());
+        req[0x20..0x28].copy_from_slice(&state1.to_le_bytes());
+        req[0x28..0x30].copy_from_slice(&bias.to_le_bytes());
+        // +0x34 = 0 доп. состояний
+        let (out, _) = self.dev.ioctl(IOCTL_ENCRYPT_T1, &req, 0xc0).ok()?;
+        if out.len() < 0x40 || out[0x30] == 0 {
+            return None;
+        }
+        Some(u64::from_le_bytes(out[0x38..0x40].try_into().ok()?))
+    }
 }
 
 /// Подмена version.dll -> %TEMP%\hbwl.dll с нужными полями PE (whitelist intelkit).

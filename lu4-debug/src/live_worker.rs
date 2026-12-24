@@ -616,6 +616,10 @@ fn send_frame(c: &mut Connection, payload: &[u8], ev: &Sender<Event>, log: &mut 
     }
     match result {
         Ok(res) => {
+            let _ = ev.send(Event::Log(
+                false,
+                format!("send-mode: {} (opcode=0x{:02x})", res.mode, payload.first().copied().unwrap_or(0)),
+            ));
             // эхо C2S в ленту
             let _ = ev.send(Event::Records(vec![(false, payload.to_vec())]));
             let _ = ev.send(Event::Sent(res));
@@ -666,12 +670,17 @@ fn send_frame_inner(
         let ctr0 = c.game.u64(conn + CONN_SEND_CTR as u64).ok();
         (conn, dec, ctr0)
     });
+    let mode = live::auto_mode(payload);
     let claimed_before = c.game.u32(st.ctx + CTX_SEND_OK2 as u64).ok();
     let returned_before = c.game.u32(st.ctx + CTX_SEND_OK as u64).ok();
-    let result = live::send_sealed(&mut c.game, st.ctx, &frame, conn, false);
+    let result = if mode == "type1" {
+        live::send_t1(&mut c.game, st.ctx, &frame, conn.unwrap_or(0), 0)
+    } else {
+        live::send_sealed(&mut c.game, st.ctx, &frame, conn, false)
+    };
     let claimed_after = c.game.u32(st.ctx + CTX_SEND_OK2 as u64).ok();
     let returned_after = c.game.u32(st.ctx + CTX_SEND_OK as u64).ok();
-    let trigger = c.game.u32(st.ctx + CTX_TRIGGER as u64).ok();
+    let trigger = c.game.u32(st.ctx + if mode == "type1" { CTX_TYPEFLAG } else { CTX_TRIGGER } as u64).ok();
     let timeout_count = c.game.u32(st.ctx + CTX_TIMEOUTS as u64).ok();
     attempt.claimed_before = claimed_before;
     attempt.claimed_after = claimed_after;
@@ -683,8 +692,8 @@ fn send_frame_inner(
     attempt.lockfail = c.game.u32(st.ctx + CTX_LOCKFAIL as u64).ok();
     let outcome = match &result {
         Ok(res) => format!(
-            "ack={} phase={} err={} ret={}/{} elapsed_ms={:.1} ok={}",
-            res.ack, res.phase, res.err, res.send_ret, frame.len(), res.dt_ms, res.ok
+            "mode={} ack={} phase={} err={} ret={}/{} elapsed_ms={:.1} ok={}",
+            res.mode, res.ack, res.phase, res.err, res.send_ret, frame.len(), res.dt_ms, res.ok
         ),
         Err(err) => format!("error={err}"),
     };

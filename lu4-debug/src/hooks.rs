@@ -416,7 +416,7 @@ pub fn install_send(g: &mut Game, force: bool) -> Result<SendState, String> {
     if cur.len() >= 6 && &cur[..6] == JMP_QWORD_PREFIX && !force {
         return Err(format!("по {hook:#x} уже стоит jmp-патч: {}", hex(&cur)));
     }
-    let code_len = TYPE2_BIN.len();
+    let code_len = SEND_BIN.len();
     let cave = pick_region(g, code_len + 0x40, true, false, true)?;
     let ctx = pick_region(g, CTX_SIZE + 0x40, false, true, true)?;
     let send_fn = g.resolve_export("ws2_32.dll", "send")?;
@@ -425,6 +425,8 @@ pub fn install_send(g: &mut Game, force: bool) -> Result<SendState, String> {
     put(g, ctx, &vec![0u8; CTX_SIZE])?;
     put_u32(g, ctx + CTX_TYPEFLAG as u64, 0)?;
     put_u64(g, ctx + CTX_SEND_FN as u64, send_fn)?;
+    // Type1: send+5 — прыжок за 5-байтовый E9-хук AC (как в herzbot)
+    put_u64(g, ctx + CTX_SEND_T1 as u64, send_fn + 5)?;
     let (sock_ptr, conn, wrapper) = match found {
         Some((s, c, w)) => {
             put_u64(g, ctx + CTX_SOCKET_PTR as u64, s)?;
@@ -435,7 +437,7 @@ pub fn install_send(g: &mut Game, force: bool) -> Result<SendState, String> {
     put_u32(g, ctx + CTX_ARMED as u64, 0)?;
     put_u64(g, ctx + CTX_TID as u64, 0)?;
 
-    let blob = bind(TYPE2_BIN, TYPE2_CTX_PATCH, TYPE2_TARGET_PATCH, TYPE2_PROLOGUE_PATCH, TYPE2_PROLOGUE, ctx, hook);
+    let blob = bind(SEND_BIN, SEND_CTX_PATCH, SEND_TARGET_PATCH, SEND_PROLOGUE_PATCH, TYPE2_PROLOGUE, ctx, hook);
     put(g, cave, &blob)?;
     if g.must_read(cave, code_len)? != blob {
         return Err("шеллкод не прочитался обратно байт-в-байт".into());
@@ -492,10 +494,13 @@ pub fn uninstall_send(g: &mut Game, st: &SendState) -> Result<(), String> {
     if !g.write(st.hook, &orig) {
         return Err("не удалось восстановить пролог".into());
     }
+    // снимаем возможный незавершённый триггер Type1/Type2
+    put_u32(g, st.ctx + CTX_TYPEFLAG as u64, 0)?;
+    put_u32(g, st.ctx + CTX_TRIGGER as u64, 0)?;
     if g.must_read(st.hook, orig.len())? != orig {
         return Err("пролог не восстановился байт-в-байт".into());
     }
-    for off in [CTX_LOCK, CTX_LOCKFAIL, CTX_TID, CTX_REENTER, CTX_PHASE, CTX_TRIGGER, CTX_ACK, CTX_SEND_RET, CTX_LEN] {
+    for off in [CTX_LOCK, CTX_LOCKFAIL, CTX_TID, CTX_REENTER, CTX_PHASE, CTX_TRIGGER, CTX_TYPEFLAG, CTX_ACK, CTX_SEND_RET, CTX_LEN] {
         put(g, st.ctx + off as u64, &[0u8; 4])?;
     }
     put(g, st.ctx + CTX_SOCKET_PTR as u64, &[0u8; 8])?;
