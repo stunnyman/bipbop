@@ -1,11 +1,11 @@
 {
     "schema_version": 2,
-    "commit": "801c60f19cb008d3b4bcc282f68a6aaa0a95c09e",
-    "indexed_at": "2026-12-24T00:53:51Z",
+    "commit": "68ce32f3c3791140932d3d07ca20ff7e09eea94f",
+    "indexed_at": "2026-12-24T22:31:41Z",
     "project": "L-re-bipbop",
-    "nodes": 1824,
-    "edges": 6229,
-    "original_size": 9764864,
-    "compressed_size": 1627088,
+    "nodes": 1873,
+    "edges": 6343,
+    "original_size": 9895936,
+    "compressed_size": 1670806,
     "compression_level": 3
 }
