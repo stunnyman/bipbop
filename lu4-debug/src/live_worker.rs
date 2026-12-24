@@ -160,6 +160,7 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
     };
     let mut live: Option<Connection> = None;
     let mut last_status = Instant::now() - Duration::from_secs(10);
+    let mut last_focus = Instant::now() - Duration::from_secs(10);
     let mut cached_status = status();
     let mut burst: Option<(std::collections::VecDeque<String>, Instant)> = None;
     // Очередь действий (цель/атака/каст/движение) с общим троттлингом.
@@ -443,6 +444,19 @@ fn worker(cmd_rx: Receiver<Command>, ev: Sender<Event>) {
                 cached_status.intelkit = s.intelkit;
                 cached_status.logitech = s.logitech;
                 let _ = ev.send(Event::Status(cached_status.clone()));
+            }
+        }
+        // псевдо-активное окно: как ensureActive в herzbot — если фокус ушёл с
+        // окна игры, возвращаем его (проверка раз в ~200 мс, пока подключено).
+        if let Some(c) = live.as_ref() {
+            if !c.paused && last_focus.elapsed() >= Duration::from_millis(200) {
+                last_focus = Instant::now();
+                let pid = c.game.pid;
+                if !crate::window::is_active(pid) {
+                    // как ensureActive в herzbot: фокус ушёл с окна игры — вернуть
+                    let line = crate::window::ensure_active_log(pid);
+                    let _ = ev.send(Event::Log(false, line));
+                }
             }
         }
         // приём S2C

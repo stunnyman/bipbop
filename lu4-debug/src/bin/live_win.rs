@@ -1,28 +1,16 @@
-//! Тест/диагностика псевдо-активного окна:
-//!   live_win win <PID>         - показать окно игры и вернуть фокус (ensure_active)
-//!   live_win wintest <PID> <N> - N раз вернуть фокус окну PID, вывод в %TEMP%\live_win.log
-//!   live_win fg                - какой PID сейчас на переднем плане
+//! Диагностика псевдо-активного окна (как herzbot `ensureActive`):
+//!   live_win win <PID>          - показать/активировать окно игры
+//!   live_win dump <PID>         - дамп всех окон PID
+//!   live_win watch <PID> <SEC>  - держать окно активным SEC секунд (лог в %TEMP%\live_win.log)
+//!   live_win fg                 - PID окна на переднем плане
 use lu4_debug::window;
-use std::{io::Write, time::Duration};
+use std::{io::Write, time::{Duration, Instant}};
 
 fn log_line(s: &str) {
     println!("{s}");
     let p = std::env::temp_dir().join("live_win.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
         let _ = writeln!(f, "{s}");
-    }
-}
-
-fn fg_pid() -> u32 {
-    unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        let h = GetForegroundWindow();
-        if h.is_null() {
-            return 0;
-        }
-        let mut pid = 0u32;
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(h, &mut pid);
-        pid
     }
 }
 
@@ -34,32 +22,31 @@ fn main() {
         "win" => {
             if let Some(h) = window::find_game_window(pid) {
                 log_line(&format!("found {}", window::describe(h)));
-                let st = window::ensure_active(pid);
-                log_line(&format!(
-                    "ensure_active: hwnd=0x{:x} was_iconic={} was_foreground={} now_foreground={} fg_pid={}",
-                    st.hwnd, st.was_iconic, st.was_foreground, st.now_foreground, fg_pid()
-                ));
+                log_line(&window::ensure_active_log(pid));
+                log_line(&format!("active={}", window::is_active(pid)));
             } else {
                 log_line(&format!("окно PID {pid} не найдено"));
             }
         }
-        "wintest" => {
-            let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(3);
-            for i in 0..n {
-                let st = window::ensure_active(pid);
-                log_line(&format!(
-                    "#{i}: {} fg_pid={}",
-                    window::ensure_active_log(pid),
-                    fg_pid()
-                ));
-                log_line(&format!(
-                    "   st hwnd=0x{:x} now_fg={} was_iconic={}",
-                    st.hwnd, st.now_foreground, st.was_iconic
-                ));
-                std::thread::sleep(Duration::from_millis(300));
+        "dump" => log_line(&window::dump_windows_log(pid)),
+        "watch" => {
+            let sec: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let t0 = Instant::now();
+            let mut n = 0u32;
+            while t0.elapsed() < Duration::from_secs(sec) {
+                if !window::is_active(pid) {
+                    log_line(&format!("#{n} {}", window::ensure_active_log(pid)));
+                }
+                n += 1;
+                std::thread::sleep(Duration::from_millis(100));
             }
+            log_line(&format!("watch done: checks={n} active={}", window::is_active(pid)));
         }
-        "fg" => log_line(&format!("fg_pid={}", fg_pid())),
-        _ => println!("usage: live_win win|wintest|fg <PID> [N]"),
+        "fg" => {
+            // pid переднего плана через describe(NULL)
+            let h = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            log_line(&format!("fg: {}", window::describe(h)));
+        }
+        _ => println!("usage: live_win win|dump|watch|fg <PID> [SEC]"),
     }
 }
