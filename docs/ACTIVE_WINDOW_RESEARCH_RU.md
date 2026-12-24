@@ -173,3 +173,24 @@ RVA `0x136a540`: `GetForegroundWindow()` сравнивает с `[rbx+0x28]` (H
   отправкой окно больше не активируется.
 - Сборка: `lu4-debug_2.exe` (`builds/active-window-patch-20261225_2`),
   коммит `ec35d1b`.
+
+## 6. build _3 — фикс Type1 (rbx в send+5)
+
+Причина фатала при Type1 (и в _1, и в _2): шеллкод вызывает ws2_32!send+5, пропуская
+первый 5-байтовый mov [rsp+8], rbx (в Type2 AC-хук сам кладёт туда bx). Поэтому
+send не сохранял bx, возвращал в нём случайное значение, и шеллкод падал на
+mov [rbx+0x58], eax (или на call rax) — отсюда критический фолт клиента и
+et=0/eturned=0 в логе.
+
+Фикс в esident/send.asm: перед call rax пишем mov qword [rsp+0x20], rbx
+(слот [rsp_entry+8], куда send кладёт bx при входе). Пересобран send.bin
+(667 байт), в config.rs обновлены SEND_TARGET_PATCH=659, SEND_PROLOGUE_PATCH=634.
+
+## 7. build _4 — исправлен слот rbx (send+5)
+
+В _3 слот был посчитан неверно ([rsp+0x20] после sub rsp,0x20 = на 0x20 выше
+нужного), поэтому фатал остался. Правильно: после sub rsp,0x20 пишем
+mov qword [rsp], rbx — после call это ровно [rsp_entry+8], куда send
+сохраняет bx на входе и откуда читает его на выходе.
+
+send.bin = 666 байт, SEND_TARGET_PATCH=658, SEND_PROLOGUE_PATCH=633.
